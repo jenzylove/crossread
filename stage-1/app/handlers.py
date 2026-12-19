@@ -79,21 +79,18 @@ class App:
     def _route(self, method, path, query, headers, raw):
         if path == "/health":
             if method != "GET":
-                return err(405, "method_not_allowed", "method not allowed")
+                return err(404, "not_found", "no such route")
             return 200, {"status": "ok"}
         if path.startswith("/_test/"):
             return self._test(method, path, raw)
-        matched, other = None, False
+        matched = None
         for m, rx, name, allowed in ROUTES:
             mt = rx.fullmatch(path)
             if mt:
                 if m == method:
                     matched = (name, allowed, mt)
                     break
-                other = True
         if matched is None:
-            if other:
-                return err(405, "method_not_allowed", "method not allowed")
             return err(404, "not_found", "no such route")
         name, allowed, mt = matched
         st = self.st
@@ -386,8 +383,6 @@ class App:
             self.st = st
             self.journal.submit(("replace", st.reset_doc, list(st.journal)))
             return 204, None
-        if path in ("/_test/reset", "/_test/export", "/_test/import"):
-            return err(405, "method_not_allowed", "method not allowed")
         return err(404, "not_found", "no such route")
 
 
