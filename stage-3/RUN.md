@@ -16,4 +16,5 @@ docker build -t exposure-stage3 . && docker run --rm -e PORT=8080 -p 8080:8080 -
 - Export format: `{"format": "exposure-3", ...}` (`GET /_test/export`). `POST /_test/import`
   accepts `exposure-3`, the stage-2 `exposure-2` and the stage-1 `exposure-1` documents.
   After a stage-1/2 import, `as_of` earlier than the document's recorded day is refused (422),
-  because those exports carry no earlier history.
+  because those exports carry no earlier history. An `exposure-3` import carries its whole
+  history and has no such floor.

@@ -616,7 +616,6 @@ class State:
             "format": FORMAT,
             "reset": self.reset_doc,
             "day": self.day,
-            "history_floor": self.floor,
             "journal": self.journal,
             "releases": by("release"),
             "yanks": by("yank"),
@@ -644,9 +643,12 @@ EVENTS = {
 }
 
 
-def restore(doc):
-    """Build a State from an export document (stage 1 or 2); raises Invalid for anything not
-    produced by this service or its stage-1 predecessor."""
+def restore(doc, floor=0):
+    """Build a State from an export document (stage 1, 2 or 3); raises Invalid for anything not
+    produced by this service or its predecessors.  An exposure-3 document carries its whole
+    history, so it has no as_of floor; `floor` is only for the service's own restart, which
+    restores the floor that an earlier stage-1/2 import set.  Stage-1 and 2 documents carry no
+    history before their day: the floor is that day."""
     try:
         if type(doc) is not dict or doc.get("format") not in FORMATS:
             raise Invalid("not an export")
@@ -665,7 +667,6 @@ def restore(doc):
         if doc["format"] == FORMAT:
             if "exposures" in doc and doc["exposures"] != st.export()["exposures"]:
                 raise Invalid("exposures mismatch")
-            floor = doc.get("history_floor", 0)
             if type(floor) is not int or not 0 <= floor <= st.day:
                 raise Invalid("bad history floor")
             st.floor = floor

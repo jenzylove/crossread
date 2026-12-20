@@ -89,8 +89,7 @@ def main():
     if reset is None:
         st = State(None)
     else:
-        st = restore({"format": "exposure-3", "reset": reset, "journal": entries,
-                      "history_floor": floor})
+        st = restore({"format": "exposure-3", "reset": reset, "journal": entries}, floor)
     journal.start()
     Handler.app = App(journal, st)
     srv = Server(("0.0.0.0", port), Handler)

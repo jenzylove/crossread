@@ -2,6 +2,8 @@
 import itertools, random, sys
 sys.path.insert(0, "../app")
 import state as S
+import os, plan as _plan
+_plan.MERGE_AT = int(os.environ.get('MERGE_AT', _plan.MERGE_AT))
 from validate import order
 
 def build(rng):

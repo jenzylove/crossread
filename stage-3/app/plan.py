@@ -16,6 +16,7 @@ from validate import order
 # A plan never depends on the clock or the load.  The only limit left is a deterministic count of
 # states one set search may expand; version classes (below) keep real fleets far under it.
 NODE_BUDGET = 1000000
+MERGE_AT = 8                  # states in a level from which equivalent ones are merged
 
 
 def in_range(vk, a, b):
@@ -105,6 +106,14 @@ class Planner:
         self.inexact = False
         self.bounds_memo = {}
         self.pair_memo = {}
+        self.sup_memo = {}       # (did, pk, vkey) -> see supported
+        self.asked_memo = {}     # (did, q) -> see asked_of
+        self.usable_memo = {}    # (did, pk) -> newer versions whose requirements are all running
+        self.dead_memo = set()   # (did, pk, vkey, dver): no set closes with pk at vkey
+        self.dver = {}           # did -> number of times the plan changed that deployment
+        self.win_memo = {}       # (did, pk) -> (lo, hi), dropped when a requirer of pk moves
+        self.fit_memo = {}       # (did, pk) -> {vkey: holds}, dropped when a package it needs moves
+        self.run_memo = {}       # (did, pk, vkey) -> its requirements ask only for packages running there
 
     # ---- helpers ----------------------------------------------------------------------
 
@@ -141,7 +150,11 @@ class Planner:
 
     def closers_of(self, e):
         if e.closers is None:
-            e.closers = self.st.closers(e.aid, e.pk, self.running[e.i], self.closer_memo)
+            # a closing version that asks for a package the deployment does not run can never be
+            # part of a plan: leave it out
+            did, pk = e.did, e.pk
+            e.closers = [c for c in self.st.closers(e.aid, pk, self.running[e.i], self.closer_memo)
+                         if self.runs_all(did, pk, c[0])]
             e.ckeys = [k for k, _ in e.closers]
             if not e.closers:
                 e.status = 2
@@ -213,6 +226,51 @@ class Planner:
                 kept.append((place, cost, need, vk, text))
         return [(vk, text) for _, _, _, vk, text in kept]
 
+    def window(self, did, pk):
+        """(lo, hi): the range of versions of `pk` that its requirers in `did` allow."""
+        got = self.win_memo.get((did, pk))
+        if got is not None:
+            return got
+        st, rels = self.st, self.st.releases
+        base = self.base_of(did)
+        plan = self.assign.get(did) or {}
+        lo = hi = None
+        for k in st.req_by.get(pk, ()):
+            if k == pk:
+                continue
+            vk = plan[k] if k in plan else base.get(k)
+            if vk is None:
+                continue
+            rec = rels[k]["by_key"].get(vk)
+            r = rec["req_map"].get(pk) if rec is not None else None
+            if r is not None:
+                if r[0] is not None and (lo is None or r[0] > lo):
+                    lo = r[0]
+                if r[1] is not None and (hi is None or r[1] < hi):
+                    hi = r[1]
+        self.win_memo[did, pk] = got = (lo, hi)
+        return got
+
+    def fits(self, did, pk, vk):
+        """Do the requirements of `pk` at `vk` hold in `did` as the plan stands (nothing else moved)?"""
+        memo = self.fit_memo.get((did, pk))
+        if memo is None:
+            memo = self.fit_memo[did, pk] = {}
+        else:
+            got = memo.get(vk)
+            if got is not None:
+                return got
+        base = self.base_of(did)
+        plan = self.assign.get(did) or {}
+        ok = True
+        for q, (a, b) in self.st.releases[pk]["by_key"][vk]["req_t"]:
+            vq = plan[q] if q in plan else base.get(q)
+            if vq is None or not in_range(vq, a, b):
+                ok = False
+                break
+        memo[vk] = ok
+        return ok
+
     def cost_of(self, items):
         """Slots the (pk, vkey) items add to the plan."""
         c = 0
@@ -227,9 +285,14 @@ class Planner:
         """items: [(pk, vkey, text)] in listing order."""
         st = self.st
         newgroups = []
+        self.dver[did] = self.dver.get(did, 0) + 1
         asg = self.assign.setdefault(did, {})
         txt = self.texts.setdefault(did, {})
         for pk, vk, text in items:
+            for q in st.req_of.get(pk, ()):
+                self.win_memo.pop((did, q), None)
+            for p in st.req_by.get(pk, ()):
+                self.fit_memo.pop((did, p), None)
             asg[pk] = vk
             txt[pk] = text
             self.ups.append((did, pk, vk, text))
@@ -300,23 +363,8 @@ class Planner:
             closers = self.closers_of(e)
             if not closers:
                 continue
-            base = self.base_of(did)
-            plan = self.assign.get(did) or {}
             # requirements of other running packages on `pk` bound the versions it may move to
-            lo = hi = None
-            for k in st.req_by.get(pk, ()):
-                if k == pk:
-                    continue
-                vk = plan[k] if k in plan else base.get(k)
-                if vk is None:
-                    continue
-                rec = rels[k]["by_key"].get(vk)
-                r = rec["req_map"].get(pk) if rec is not None else None
-                if r is not None:
-                    if r[0] is not None and (lo is None or r[0] > lo):
-                        lo = r[0]
-                    if r[1] is not None and (hi is None or r[1] < hi):
-                        hi = r[1]
+            lo, hi = self.window(did, pk)
             ck = e.ckeys
             i0 = bisect.bisect_left(ck, lo) if lo is not None else 0
             i1 = bisect.bisect_left(ck, hi) if hi is not None else len(ck)
@@ -326,13 +374,7 @@ class Planner:
                 vk, text = closers[j]
                 if used + (0 if (not plain and (pk, vk) in groups) else 1) > slots:
                     continue
-                ok = True
-                for q, (a, b) in rels[pk]["by_key"][vk]["req_t"]:
-                    vq = plan[q] if q in plan else base.get(q)
-                    if vq is None or not in_range(vq, a, b):
-                        ok = False
-                        break
-                if ok:
+                if self.fits(did, pk, vk):
                     self.add(did, [(pk, vk, text)])
                     placed = True
                     break
@@ -371,7 +413,7 @@ class Planner:
             b = self.pair_memo[key] = sorted(got)
         return b
 
-    def future_key(self, state, assign, cost):
+    def future_key(self, state, new, plan, cost):
         """What the rest of a search can still notice about a partial set: two partial sets that
         move the same packages, cost the same, and agree on this are completed by exactly the same
         additions, so only the canonically smaller of them needs to be kept.
@@ -384,10 +426,10 @@ class Planner:
         pend = {}
         for pk, vk, _ in state:
             for k in st.req_by.get(pk, ()):
-                if k not in assign:
+                if k not in new and k not in plan:
                     places.append((pk, k, bisect.bisect_right(self.pair_bounds(pk, k), vk)))
             for q, (a, b) in rels[pk]["by_key"][vk]["req_t"]:
-                if q in assign:
+                if q in new or q in plan:
                     continue
                 lo, hi = pend.get(q, (None, None))
                 if a is not None and (lo is None or a > lo):
@@ -398,27 +440,145 @@ class Planner:
         places.sort()
         return (cost, tuple(pk for pk, _, _ in state), tuple(places), tuple(sorted(pend.items())))
 
-    def mend_options(self, did, base, assign, brk, memo):
+    def asked_of(self, did, q):
+        """[(k, lo, hi)]: the packages `did` runs, at the version it runs, whose requirements
+        put a range on `q`."""
+        got = self.asked_memo.get((did, q))
+        if got is None:
+            base, rels, got = self.base_of(did), self.st.releases, []
+            for k in self.st.req_by.get(q, ()):
+                vk = base.get(k)
+                if vk is not None:
+                    rec = rels[k]["by_key"].get(vk)
+                    r = rec["req_map"].get(q) if rec is not None else None
+                    if r is not None:
+                        got.append((k, r[0], r[1]))
+            self.asked_memo[did, q] = got
+        return got
+
+    def runs_all(self, did, pk, vk):
+        """Do the requirements of `pk` at `vk` ask only for packages that `did` runs?"""
+        ok = self.run_memo.get((did, pk, vk))
+        if ok is None:
+            base = self.base_of(did)
+            ok = self.run_memo[did, pk, vk] = all(
+                q in base for q, _ in self.st.releases[pk]["by_key"][vk]["req_t"])
+        return ok
+
+    def supported(self, did, q, w):
+        """Can `q` at `w` possibly be part of a valid set in `did`?  Looks only at the
+        requirements of `q` at `w` and, recursively, of the versions that could meet them
+        (cycles are assumed fine, and the plan's own upgrades are ignored), so a False is
+        certain and a True only means that no quick argument rules it out."""
+        key = (did, q, w)
+        got = self.sup_memo.get(key)
+        if got is not None:
+            return got
+        self.sup_memo[key] = True
+        base = self.base_of(did)
+        ok = True
+        for r, (a, b) in self.st.releases[q]["by_key"][w]["req_t"]:
+            vr = base.get(r)
+            if vr is None:
+                ok = False
+                break
+            if (a is None or vr >= a) and (b is None or vr < b):
+                continue
+            for u, _ in self.newer_usable(did, r):
+                if (a is None or u >= a) and (b is None or u < b) and self.supported(did, r, u):
+                    break
+            else:
+                ok = False
+                break
+        self.sup_memo[key] = ok
+        return ok
+
+    def newer_usable(self, did, pk):
+        """`newer`, without the versions that ask for a package `did` does not run."""
+        got = self.usable_memo.get((did, pk))
+        if got is None:
+            got = self.usable_memo[did, pk] = [(vk, t) for vk, t in self.newer(did, pk)
+                                               if self.runs_all(did, pk, vk)]
+        return got
+
+    def mend_options(self, did, base, new, plan, brk, memo):
         """Ways to mend the broken requirement `brk` = (k, q, a, b): move q into the range, or
         move k itself.  Only versions no constraint distinguishes from a smaller one are tried."""
         k, q, a, b = brk
         opts = []
-        if q in base and q not in assign:
+        if q in base and q not in new and q not in plan:
+            # q must also satisfy every other requirement that moved packages put on it
+            rels = self.st.releases
+            for k2, vk2 in new.items():
+                r = rels[k2]["by_key"][vk2]["req_map"].get(q)
+                if r is not None:
+                    if r[0] is not None and (a is None or r[0] > a):
+                        a = r[0]
+                    if r[1] is not None and (b is None or r[1] < b):
+                        b = r[1]
+            for k2, vk2 in plan.items():
+                r = rels[k2]["by_key"][vk2]["req_map"].get(q)
+                if r is not None:
+                    if r[0] is not None and (a is None or r[0] > a):
+                        a = r[0]
+                    if r[1] is not None and (b is None or r[1] < b):
+                        b = r[1]
             mk = (0, q, a, b)
             got = memo.get(mk)
             if got is None:
-                fit = [(vk, text) for vk, text in self.newer(did, q) if in_range(vk, a, b)]
+                fit = [(vk, text) for vk, text in self.newer_usable(did, q)
+                       if in_range(vk, a, b) and self.supported(did, q, vk)]
                 got = memo[mk] = self.classes(q, fit)
             for vk, text in got:
                 opts.append((q, vk, text))
-        if k in base and k not in assign:
+        if k in base and k not in new and k not in plan:
             mk = (1, k)
             got = memo.get(mk)
             if got is None:
-                got = memo[mk] = self.classes(k, self.newer(did, k))
+                got = memo[mk] = self.classes(
+                    k, [c for c in self.newer_usable(did, k) if self.supported(did, k, c[0])])
             for vk, text in got:
                 opts.append((k, vk, text))
         return opts
+
+    def check(self, did, base, plan, new):
+        """Rule 3 for a partial set `new` on top of the plan's own upgrades of the deployment
+        (`plan`, which already holds): -> (first broken requirement or None, hopeless).  A broken
+        requirement is hopeless when both packages have moved already (or the one it needs is
+        not running), so that nothing added later can mend it."""
+        rels, req_by = self.st.releases, self.st.req_by
+        brk = None
+        hopeless = False
+        for k, vk in new.items():
+            for q, (a, b) in rels[k]["by_key"][vk]["req_t"]:
+                if q in new:
+                    vq = new[q]
+                elif q in plan:
+                    vq = plan[q]
+                else:
+                    vq = base.get(q)
+                    if vq is None:
+                        return (k, q, a, b), True
+                    if (a is None or vq >= a) and (b is None or vq < b):
+                        continue
+                    if brk is None:
+                        brk = (k, q, a, b)
+                    continue
+                if not ((a is None or vq >= a) and (b is None or vq < b)):
+                    return (k, q, a, b), True
+        for q, vq in new.items():
+            for k, a, b in self.asked_of(did, q):
+                if k in new or k in plan:
+                    continue
+                if brk is None and not ((a is None or vq >= a) and (b is None or vq < b)):
+                    brk = (k, q, a, b)
+            for k, vk in plan.items():
+                if k in new:
+                    continue
+                r = rels[k]["by_key"][vk]["req_map"].get(q)
+                if r is not None and not in_range(vq, r[0], r[1]):
+                    return (k, q, r[0], r[1]), True
+        return brk, hopeless
 
     def find_set(self, e):
         """Smallest set of upgrades of e's deployment that includes e's package at one of its
@@ -429,62 +589,87 @@ class Planner:
         mending the first broken one, so every smallest valid set is reached.  The number of
         states is kept down by (1) trying only versions that no constraint can tell apart from a
         smaller one (`classes`), and (2) merging partial sets that the rest of the search cannot
-        tell apart (`future_key`), keeping the canonically smaller one."""
+        tell apart (`future_key`), keeping the canonically smaller one.  A search that ends with
+        nothing found and without ever having been cut short by the slot limit shows that none of
+        its closing versions can be used while the deployment's plan stays as it is; that is
+        remembered, because other exposures of the package and later passes ask the same."""
         did = e.did
         remaining = self.slots - self.used()
         if remaining <= 0 and (e.pk[0] == "plain" or not self.group_pk.get(e.pk)):
             return None, 2
         plan = self.assign.get(did) or {}
         base = self.base_of(did)
+        ver = self.dver.get(did, 0)
+        dead, pkey = self.dead_memo, e.pk
+        # a closing version that asks for a package this deployment does not run cannot be used
+        usable = []
+        for vk, text in e.closers:
+            if (did, pkey, vk, ver) in dead:
+                continue
+            if self.runs_all(did, pkey, vk) and self.supported(did, pkey, vk):
+                usable.append((vk, text))
+        if not usable:
+            return None, 1
         pruned = False
         memo = {}
         nodes = 0
-        level = {}                 # future key -> (state, assign, broken requirement)
+        skip = 0
+        level = {}                 # future key -> (state, new, broken requirement, cost)
         valid = []
-        for vk, text in self.classes(e.pk, e.closers):
-            state = ((e.pk, vk, text),)
-            cost = self.cost_of([(pk, v) for pk, v, _ in state])
+        for vk, text in self.classes(pkey, usable):
+            state = ((pkey, vk, text),)
+            cost = self.cost_of([(pkey, vk)])
             if cost > remaining:
                 pruned = True
                 continue
-            assign = dict(plan)
-            assign[e.pk] = vk
-            brk = broken_in(self.st, base, assign)
+            new = {pkey: vk}
+            brk, hopeless = self.check(did, base, plan, new)
             if brk is None:
                 valid.append(state)
-            elif not stuck(self.st, base, assign):
-                level[None, state] = (state, assign, brk, cost)
+            elif not hopeless:
+                level[None, state] = (state, new, brk, cost)
         while not valid and level:
             nxt = {}
-            for state, assign, brk, cost in level.values():
+            for state, new, brk, cost in level.values():
                 nodes += 1
                 if nodes > NODE_BUDGET:
                     self.inexact = True
                     return None, 1
-                for o in self.mend_options(did, base, assign, brk, memo):
+                for o in self.mend_options(did, base, new, plan, brk, memo):
                     ns = tuple(sorted(state + (o,)))
                     ncost = self.cost_of([(pk, v) for pk, v, _ in ns])
                     if ncost > remaining:
                         pruned = True
                         continue
-                    nassign = dict(assign)
-                    nassign[o[0]] = o[1]
-                    nbrk = broken_in(self.st, base, nassign)
+                    nnew = dict(new)
+                    nnew[o[0]] = o[1]
+                    nbrk, hopeless = self.check(did, base, plan, nnew)
                     if nbrk is None:
                         valid.append(ns)
                         continue
-                    if valid:
+                    if valid or hopeless:
                         continue
-                    if stuck(self.st, base, nassign) \
-                            or not self.mend_options(did, base, nassign, nbrk, memo):
+                    if not self.mend_options(did, base, nnew, plan, nbrk, memo):
                         continue                 # nothing can mend it: no set grows from here
-                    key = self.future_key(ns, nassign, ncost)
-                    old = nxt.get(key)
-                    if old is None or ns < old[0]:
-                        nxt[key] = (ns, nassign, nbrk, ncost)
+                    nxt[None, ns] = (ns, nnew, nbrk, ncost)
             if valid:
                 return min(valid), 0
+            if skip:
+                skip -= 1
+            elif len(nxt) >= MERGE_AT:               # many states: merge those that look alike
+                merged = {}
+                for ns, nnew, nbrk, ncost in nxt.values():
+                    key = self.future_key(ns, nnew, plan, ncost)
+                    old = merged.get(key)
+                    if old is None or ns < old[0]:
+                        merged[key] = (ns, nnew, nbrk, ncost)
+                if len(merged) * 5 > len(nxt) * 4:   # hardly any merged: not worth it for a while
+                    skip = 3
+                nxt = merged
             level = nxt
         if valid:
             return min(valid), 0
+        if not pruned:
+            for vk, _ in usable:
+                dead.add((did, pkey, vk, ver))
         return None, 2 if pruned else 1
