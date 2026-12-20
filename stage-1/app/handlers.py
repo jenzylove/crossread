@@ -1,4 +1,5 @@
 """Request handling: routing, the §4 check order, idempotency (§12), and the endpoints."""
+import collections
 import json
 import re
 import threading
@@ -55,20 +56,61 @@ ROUTES = [
 ROUTES = [(m, re.compile(p), n, a) for m, p, n, a in ROUTES]
 
 
+class FairLock:
+    """FIFO lock: a waiter is never starved by threads that arrive later."""
+
+    def __init__(self):
+        self._mutex = threading.Lock()
+        self._held = False
+        self._waiters = collections.deque()
+
+    def __enter__(self):
+        with self._mutex:
+            if not self._held:
+                self._held = True
+                return
+            w = threading.Lock()
+            w.acquire()
+            self._waiters.append(w)
+        w.acquire()          # ownership is handed over by __exit__
+
+    def __exit__(self, *exc):
+        with self._mutex:
+            if self._waiters:
+                self._waiters.popleft().release()
+            else:
+                self._held = False
+
+
 class App:
     def __init__(self, journal, st):
         self.journal = journal
         self.st = st
-        self.lock = threading.Lock()
+        self.lock = FairLock()
+        # GET responses (status, serialized bytes) of the current state; cleared whenever the
+        # state changes, so a hit is exactly what a fresh computation would answer.
+        self.cache = {}
 
     # ---- entry point ------------------------------------------------------------------
 
     def handle(self, method, path, query, headers, raw):
         """-> (status, payload) where payload is a dict, bytes (pre-serialized) or None."""
+        cacheable = method == "GET" and path != "/health" and not path.startswith("/_test/")
+        if cacheable:
+            key = (path, query, headers.get("Authorization"))
+            hit = self.cache.get(key)
+            if hit is not None:
+                self.journal.sync()
+                return hit
         with self.lock:
             try:
                 status, payload = self._route(method, path, query, headers, raw)
-            except Exception as exc:  # a bug: do not leak, do not die
+                if cacheable and status < 500:
+                    payload = json.dumps(payload, separators=(",", ":")).encode()
+                    if len(self.cache) > 4000:
+                        self.cache.clear()
+                    self.cache[key] = (status, payload)
+            except Exception:  # a bug: do not leak, do not die
                 import traceback
                 traceback.print_exc()
                 status, payload = err(500, "internal_error", "internal error")
@@ -143,6 +185,8 @@ class App:
         entry = {"caller": kind, "key": key, "path": path, "body": obj, "status": status,
                  "resp": resp, "event": event}
         st.apply_entry(entry)
+        if event is not None:
+            self.cache.clear()
         self.journal.submit(("append", entry))
         return status, resp
 
@@ -369,6 +413,7 @@ class App:
             except Invalid as exc:
                 return err(422, "validation_failed", str(exc))
             self.st = S.State(doc)
+            self.cache.clear()
             self.journal.submit(("replace", doc, []))
             return 204, None
         if path == "/_test/export" and method == "GET":
@@ -381,6 +426,7 @@ class App:
             except Invalid as exc:
                 return err(422, "validation_failed", str(exc))
             self.st = st
+            self.cache.clear()
             self.journal.submit(("replace", st.reset_doc, list(st.journal)))
             return 204, None
         return err(404, "not_found", "no such route")

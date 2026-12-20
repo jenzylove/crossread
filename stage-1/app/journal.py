@@ -50,6 +50,12 @@ class Journal:
         with self.cv:
             return self.submitted
 
+    def sync(self):
+        """Wait until everything submitted so far is durable."""
+        seq = self.submitted
+        if self.durable < seq:
+            self.wait(seq)
+
     def wait(self, seq):
         with self.cv:
             while self.durable < seq:

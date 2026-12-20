@@ -1,4 +1,5 @@
 """Exposure service, stage 1: HTTP server (stdlib) over the journaled state."""
+import gc
 import json
 import os
 import socketserver
@@ -63,7 +64,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, payload)
 
     def _send(self, status, payload):
-        body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
+        body = payload if isinstance(payload, bytes) else b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
         head = "HTTP/1.1 %d %s\r\n" % (status, REASONS.get(status, "Status"))
         if status != 204:
             head += "Content-Type: application/json\r\n"
@@ -76,6 +77,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    gc.set_threshold(100000, 50, 1000)   # the state holds millions of live objects
+    sys.setswitchinterval(0.0005)   # many short requests: hand the GIL over quickly
     port = int(os.environ.get("PORT", "8080"))
     data = os.environ.get("DATA_DIR", "/data")
     os.makedirs(data, exist_ok=True)
