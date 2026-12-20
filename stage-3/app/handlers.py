@@ -468,6 +468,8 @@ class App:
         if "as_of" not in params:
             return None
         txt = params["as_of"]
+        if isinstance(txt, list):
+            raise Invalid("as_of is repeated")
         if not re.fullmatch(r"0|[1-9][0-9]*", txt):
             raise Invalid("as_of must be a day")
         d = int(txt)
@@ -483,8 +485,14 @@ class App:
             raise Invalid("bad query")
         params = {}
         for k, v in pairs:
-            if k not in allowed or k in params:
+            if k not in allowed:
                 raise Invalid("unknown or repeated parameter %s" % k)
+            if k in params:
+                if k != "as_of":
+                    raise Invalid("unknown or repeated parameter %s" % k)
+                params[k] = [params[k]] if not isinstance(params[k], list) else params[k]
+                params[k].append(v)
+                continue
             params[k] = v
         return params
 
@@ -494,7 +502,8 @@ class App:
         except _Refuse as r:
             return r.status, r.payload
         try:
-            d = self._as_of(self._params(query, ("as_of",)))
+            params = self._params(query, ("as_of",))
+            d = self._as_of(params)
         except Invalid as exc:
             return err(422, "validation_failed", str(exc))
         if d is None:
