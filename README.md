@@ -92,7 +92,7 @@ The full table, with each ruling, is in [`FACTORY.md`](FACTORY.md#what-it-caught
 
 ## Built during the event
 
-The factory design and the four mandates were written before the run. Every line under `stage-N/` was written by the seats in the room during the run, from Sun 20 Dec 00:05 WAT to Mon 21 Dec 20:27 WAT. Nobody rewrote the history. The last commit adds only these documents, `mandates/`, `room.json` and `usage.json`.
+The factory design and the four mandates were written before the run. Every line under `stage-N/` was written by the seats in the room during the run, from Sun 20 Dec 00:05 WAT to Mon 21 Dec 20:27 WAT. Nobody rewrote the history. The commits after `ac97e01` add only these documents, `mandates/`, `room.json` and `usage.json`.
 
 **AI use:** the four seats are AI coding agents: three Claude Code seats on `claude-sonnet-5-5`, and one OpenCode seat on DeepSeek V4.1 Flash through Fortytwo. Claude Code also helped write these documents. The factory design is ours.
 
