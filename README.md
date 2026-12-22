@@ -96,4 +96,4 @@ The factory design and the four mandates were written before the run. Every line
 
 **AI use:** the four seats are AI coding agents: three Claude Code seats on `claude-sonnet-5-5`, and one OpenCode seat on DeepSeek V4.1 Flash through Fortytwo. Claude Code also helped write these documents. The factory design is ours.
 
-Built by Dollar ([jenzylove](https://github.com/jenzylove)).
+Built by JDollar ([jenzylove](https://github.com/jenzylove)).
